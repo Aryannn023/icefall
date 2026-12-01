@@ -11,19 +11,33 @@ wallpaper and behind your windows.
 
 No Xcode project, no package manager, no dependencies.
 
-## Build and run
+## Install
+
+```sh
+git clone https://github.com/Aryannn023/icefall.git
+cd icefall
+bash install.sh
+```
+
+That builds the app, quits any running copy, installs it to
+`/Applications/Icefall.app` and launches it. A snowflake appears in the menu bar;
+everything else is controlled from there.
+
+Build without installing:
 
 ```sh
 bash build.sh          # or ./build.sh if the executable bit survived the clone
 open dist/Icefall.app
 ```
 
-The built app is `dist/Icefall.app`. A snowflake appears in the menu bar;
-everything else is controlled from there.
+Install to another folder: `bash install.sh --dest "$HOME/Applications"`.
 
-To install it, copy the bundle somewhere stable such as `/Applications`. The
-login item follows the app if you move it, so doing this before turning on
-**Start at login** is the tidy order.
+The login item follows the app if you move it, so install somewhere permanent
+before turning on **Start at login**.
+
+**Every step in detail — requirements, first run, all menu items, updating,
+uninstalling, Gatekeeper, troubleshooting, notarizing — is in
+[INSTALL.md](INSTALL.md).**
 
 ## Menu bar
 
@@ -61,9 +75,13 @@ land silently.
 If you deleted the app without using the menu item, remove the leftover agent:
 
 ```sh
-rm ~/Library/LaunchAgents/local.icefall.app.login.plist
+pkill -x Icefall
+rm -f ~/Library/LaunchAgents/local.icefall.app.login.plist
 defaults delete local.icefall.app
+rm -rf /Applications/Icefall.app
 ```
+
+More in [INSTALL.md](INSTALL.md#8-uninstalling-completely).
 
 ## Distribution
 
@@ -75,6 +93,9 @@ codesign --force --deep --options runtime --sign "Developer ID Application: …"
 xcrun notarytool submit dist/Icefall.zip --keychain-profile … --wait
 xcrun stapler staple dist/Icefall.app
 ```
+
+See [INSTALL.md §9](INSTALL.md#9-sharing-it-with-someone-else) for the full
+notarisation steps.
 
 ## Licence
 
