@@ -47,7 +47,20 @@ final class IceView: NSView {
 
     private let ice = CGColor(srgbRed: 0.88, green: 0.96, blue: 1.0, alpha: 1)
 
+    /// Soft falloff behind the biggest crystals: bright in the middle, gone at the rim.
+    private static let glow = CGGradient(
+        colorsSpace: CGColorSpaceCreateDeviceRGB(),
+        colors: [
+            CGColor(srgbRed: 0.88, green: 0.96, blue: 1.0, alpha: 0.16),
+            CGColor(srgbRed: 0.88, green: 0.96, blue: 1.0, alpha: 0.0),
+        ] as CFArray,
+        locations: [0.0, 1.0]
+    )
+
     var particleCount: Int { particles.count }
+
+    /// Slower fall and gentler drift, for people who ask macOS to reduce motion.
+    var reducedMotion = false
 
     var isPaused = false {
         didSet { isPaused ? stopAnimating() : startAnimating() }
@@ -94,7 +107,9 @@ final class IceView: NSView {
     func advance(_ seconds: CGFloat) {
         guard bounds.width > 0, bounds.height > 0, seconds > 0 else { return }
         time += seconds
-        let wind = sin(time * 0.21) * 13 + sin(time * 0.53 + 1.7) * 6
+        let calm: CGFloat = reducedMotion ? 0.35 : 1
+        let speedScale: CGFloat = reducedMotion ? 0.7 : 1
+        let wind = (sin(time * 0.21) * 13 + sin(time * 0.53 + 1.7) * 6) * calm
         let height = bounds.height
         let width = bounds.width
 
@@ -102,8 +117,8 @@ final class IceView: NSView {
             var p = particles[index]
             p.phase += p.swaySpeed * seconds
             p.rotation += p.spin * seconds
-            p.y += p.speed * seconds
-            p.x += (sin(p.phase) * p.sway + wind * (0.35 + p.size * 0.09)) * seconds
+            p.y += p.speed * speedScale * seconds
+            p.x += (sin(p.phase) * p.sway * calm + wind * (0.35 + p.size * 0.09)) * seconds
 
             if p.y - p.size * 2 > height + 10 {
                 p = makeParticle()
@@ -235,7 +250,7 @@ final class IceView: NSView {
         let flakesSmall = (0..<Self.alphaSteps).map { _ in Group() }
         let flakesLarge = (0..<Self.alphaSteps).map { _ in Group() }
         let shards = (0..<Self.alphaSteps).map { _ in Group() }
-        let halos = Group()
+        var glows: [Particle] = []
         let dots = Group()
 
         for p in particles {
@@ -256,9 +271,7 @@ final class IceView: NSView {
                 group.used = true
                 appendFlake(p, to: group.path)
                 if large {
-                    halos.used = true
-                    let halo = p.size * 2.4
-                    halos.path.addEllipse(in: CGRect(x: p.x - halo, y: p.y - halo, width: halo * 2, height: halo * 2))
+                    glows.append(p)
                 }
                 dots.used = true
                 let node = max(0.5, p.size * 0.15)
@@ -273,11 +286,19 @@ final class IceView: NSView {
         ctx.setFillColor(ice)
         ctx.setStrokeColor(ice)
 
-        // crystal halos, one faint pass
-        if halos.used {
-            ctx.setAlpha(0.05)
-            ctx.addPath(halos.path)
-            ctx.fillPath()
+        // a soft bloom behind the largest crystals, fading out instead of ending in a disc
+        if let glow = Self.glow {
+            for p in glows {
+                let radius = p.size * 2.2
+                ctx.drawRadialGradient(
+                    glow,
+                    startCenter: CGPoint(x: p.x, y: p.y),
+                    startRadius: 0,
+                    endCenter: CGPoint(x: p.x, y: p.y),
+                    endRadius: radius,
+                    options: []
+                )
+            }
         }
 
         // distant grains
