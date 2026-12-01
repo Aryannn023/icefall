@@ -1,0 +1,27 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Icefall.app
+        run: bash build.sh
+
+      - name: Lint the bundle metadata
+        run: plutil -lint dist/Icefall.app/Contents/Info.plist
+
+      - name: Check the icon was generated
+        run: test -s dist/Icefall.app/Contents/Resources/AppIcon.icns
+
+      - name: Offscreen render check
+        run: |
+          swiftc -O -target "$(uname -m)-apple-macos13.0" \
+            src/IceView.swift tools/main.swift -o rendercheck
+          ./rendercheck
