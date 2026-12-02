@@ -3,9 +3,9 @@ import AppKit
 /// A borderless, transparent window that ignores every mouse event.
 final class IceWindow: NSWindow {
 
-    init(screen: NSScreen, view: NSView, level: NSWindow.Level) {
+    init(frame frameRect: NSRect, view: NSView, level: NSWindow.Level) {
         super.init(
-            contentRect: screen.frame,
+            contentRect: frameRect,
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
@@ -19,7 +19,7 @@ final class IceWindow: NSWindow {
         collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
         self.level = level
         contentView = view
-        setFrame(screen.frame, display: true)
+        setFrame(frameRect, display: true)
     }
 
     override var canBecomeKey: Bool { false }
