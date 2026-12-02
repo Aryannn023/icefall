@@ -107,6 +107,20 @@ check("rejected flake adds no snow", abs(afterInset - beforeInset) < 0.001)
 let below = store.trySettle(globalX: 300, fromY: 320, toY: 300, radius: 3)
 check("flake below the top edge does not land", below == false)
 
+// The cap: keep landing on one column until the pile refuses more snow. A drift
+// deeper than this would swallow the window's title bar.
+let capped = PileStore()
+capped.refresh(windows: [window], now: 1, melt: false)
+for _ in 0..<200 {
+    _ = capped.trySettle(globalX: 300, fromY: 506, toY: 494, radius: 3)
+}
+let peak = capped.drawablePiles().first?.columns.max() ?? 0
+check(
+    "pile height is capped",
+    peak >= 8 && peak <= SnowPile.maximumHeight + 0.001,
+    "peak=\(String(format: "%.2f", peak)) cap=\(SnowPile.maximumHeight)"
+)
+
 // Front-to-back order: a flake inside two overlapping windows must stop at the
 // front one.
 let back = TrackedWindow(
