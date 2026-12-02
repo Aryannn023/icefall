@@ -71,7 +71,7 @@ samples of `ps -o time=` with Low Power Mode overridden, arm64 slice:
 | Blizzard + snow on windows | ~3.2% |
 
 The target was under 3% at Medium on Apple silicon. Light and Medium cost almost
- the same: compositing a full-screen transparent overlay is the floor, and the
+the same: compositing a full-screen transparent overlay is the floor, and the
 crystal count barely moves it. **There is no Intel measurement yet** — see
 `TESTING.md`.
 
