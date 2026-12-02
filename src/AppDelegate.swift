@@ -1,99 +1,44 @@
 import AppKit
+import CoreGraphics
 import IOKit.ps
-
-/// Starts the app at login via a per-user LaunchAgent in ~/Library/LaunchAgents.
-/// The agent holds no state of its own: the plist being present is the "on" state,
-/// so turning it off is simply removing the file.
-enum LoginItem {
-    static let label = "local.icefall.app.login"
-
-    static var plistURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/LaunchAgents/\(label).plist")
-    }
-
-    static var isEnabled: Bool {
-        FileManager.default.fileExists(atPath: plistURL.path)
-    }
-
-    static func setEnabled(_ enabled: Bool) throws {
-        let fileManager = FileManager.default
-
-        guard enabled else {
-            if fileManager.fileExists(atPath: plistURL.path) {
-                try fileManager.removeItem(at: plistURL)
-            }
-            return
-        }
-
-        let executable = Bundle.main.executableURL?.resolvingSymlinksInPath()
-        guard let program = executable?.path else {
-            throw CocoaError(.fileNoSuchFile)
-        }
-
-        let agent: [String: Any] = [
-            "Label": label,
-            "ProgramArguments": [program],
-            "RunAtLoad": true,
-            "ProcessType": "Interactive",
-            "LimitLoadToSessionType": "Aqua",
-        ]
-        let data = try PropertyListSerialization.data(fromPropertyList: agent, format: .xml, options: 0)
-        try fileManager.createDirectory(
-            at: plistURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        try data.write(to: plistURL, options: .atomic)
-    }
-}
+import QuartzCore
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
 
-    private enum Key {
-        static let intensity = "icefall.intensity"
-        static let above = "icefall.aboveWindows"
-        static let paused = "icefall.paused"
-        static let pauseOnBattery = "icefall.pauseOnBattery"
-        static let nightOnly = "icefall.nightOnly"
-        static let allDisplays = "icefall.allDisplays"
-        static let hiddenUntil = "icefall.hiddenUntil"
-    }
+    private let store = SettingsStore.shared
 
-    /// Night runs from 18:00 to 06:00 local time.
-    private static let nightStart = 18
-    private static let nightEnd = 6
+    private var flakeWindows: [NSWindow] = []
+    private var flakeViews: [IceView] = []
+    private var pileWindows: [NSWindow] = []
+    private var pileViews: [PileView] = []
+    private var sceneSignature = ""
 
-    private var windows: [NSWindow] = []
-    private var views: [IceView] = []
     private var statusItem: NSStatusItem?
+    private var settingsController: SettingsWindowController?
 
     private var intensityItems: [NSMenuItem] = []
     private var layerItems: [NSMenuItem] = []
     private var displayItems: [NSMenuItem] = []
 
     private var pauseItem: NSMenuItem?
-    private var loginItemMenuEntry: NSMenuItem?
+    private var loginEntry: NSMenuItem?
     private var batteryItem: NSMenuItem?
     private var nightItem: NSMenuItem?
     private var hideItem: NSMenuItem?
+    private var windowSnowItem: NSMenuItem?
+    private var lowPowerItem: NSMenuItem?
 
     private var pollTimer: Timer?
     private var onBattery = false
     private var screensAwake = true
+    private var lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+    private var idleSeconds: TimeInterval = 0
 
-    // MARK: - Stored settings
-
-    private var intensity: Int { UserDefaults.standard.integer(forKey: Key.intensity) }
-    private var aboveWindows: Bool { UserDefaults.standard.bool(forKey: Key.above) }
-    private var paused: Bool { UserDefaults.standard.bool(forKey: Key.paused) }
-    private var pauseOnBattery: Bool { UserDefaults.standard.bool(forKey: Key.pauseOnBattery) }
-    private var nightOnly: Bool { UserDefaults.standard.bool(forKey: Key.nightOnly) }
-    private var allDisplays: Bool { UserDefaults.standard.bool(forKey: Key.allDisplays) }
-
-    private var hiddenUntil: Date? {
-        let stamp = UserDefaults.standard.double(forKey: Key.hiddenUntil)
-        return stamp > 0 ? Date(timeIntervalSince1970: stamp) : nil
-    }
+    /// Night runs from 18:00 to 06:00 local time.
+    private static let nightStart = 18
+    private static let nightEnd = 6
+    /// "Idle" means five minutes without a mouse or keyboard event.
+    private static let idleThreshold: TimeInterval = 300
 
     // MARK: - Derived state
 
@@ -102,7 +47,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var isHiddenForNow: Bool {
-        guard let until = hiddenUntil else { return false }
+        guard let until = store.hiddenUntil else { return false }
         return until > Date()
     }
 
@@ -113,28 +58,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// One place that decides whether the crystals should be falling.
     private var shouldAnimate: Bool {
-        if paused { return false }
+        if store.paused { return false }
         if !screensAwake { return false }
         if isHiddenForNow { return false }
-        if pauseOnBattery && onBattery { return false }
-        if nightOnly && !isNight { return false }
+        if store.pauseOnBattery && onBattery { return false }
+        if store.nightOnly && !isNight { return false }
+        if lowPowerMode && store.pauseInLowPower { return false }
+        if store.pauseWhenIdle && idleSeconds > Self.idleThreshold { return false }
         return true
     }
 
-    /// Reduce Motion trades density for the same look, calmer.
-    private var viewIntensity: Int {
-        reduceMotion ? min(intensity, 0) : intensity
-    }
-
     private var windowLevel: NSWindow.Level {
-        aboveWindows
+        store.aboveWindows
             ? .floating
             : NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
     }
 
+    /// Settled snow always sits above windows, even when the falling crystals are
+    /// configured to fall behind them. Snow on a window edge that you cannot see
+    /// would be pointless; the falling layer stays where the user put it.
+    private var pileLevel: NSWindow.Level {
+        NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.floatingWindow)))
+    }
+
     private var targetScreens: [NSScreen] {
-        guard !allDisplays else { return NSScreen.screens }
-        return NSScreen.main.map { [$0] } ?? Array(NSScreen.screens.prefix(1))
+        guard store.allDisplays else {
+            return NSScreen.main.map { [$0] } ?? Array(NSScreen.screens.prefix(1))
+        }
+        return NSScreen.screens.filter { store.isEnabled($0) }
+    }
+
+    /// The rectangle an overlay covers: the whole screen, or the visible area when
+    /// the user asked the snow to stay off the menu bar and the Dock.
+    private func overlayFrame(for screen: NSScreen) -> NSRect {
+        store.avoidEdges ? screen.visibleFrame : screen.frame
     }
 
     // MARK: - Lifecycle
@@ -145,25 +102,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             exit(0)
         }
-
-        UserDefaults.standard.register(defaults: [
-            Key.intensity: 1,
-            Key.above: false,
-            Key.paused: false,
-            Key.pauseOnBattery: false,
-            Key.nightOnly: false,
-            Key.allDisplays: true,
-        ])
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         buildStatusItem()
-        buildWindows()
-        // Keep the login agent pointing at wherever the app lives now.
-        if LoginItem.isEnabled { try? LoginItem.setEnabled(true) }
+        rebuildScenes()
         startMonitoring()
+        LoginItem.migrateIfNeeded()
         applyState()
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(settingsChanged(_:)),
+            name: SettingsStore.didChange,
+            object: nil
+        )
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -173,35 +127,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func anotherInstanceIsRunning() -> Bool {
-        let identifier = Bundle.main.bundleIdentifier ?? "local.icefall.app"
+        let identifier = Bundle.main.bundleIdentifier ?? "com.aryannn.icefall"
         let current = NSRunningApplication.current
         let same = NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
         return same.contains { $0 != current }
     }
 
-    // MARK: - Windows
+    // MARK: - Overlays
 
-    private func buildWindows() {
-        for window in windows { window.orderOut(nil) }
-        windows.removeAll()
-        views.removeAll()
-
-        let level = windowLevel
-        for screen in targetScreens {
-            let view = IceView(
-                frame: NSRect(origin: .zero, size: screen.frame.size),
-                intensity: viewIntensity
-            )
-            let window = IceWindow(screen: screen, view: view, level: level)
-            window.orderFrontRegardless()
-            windows.append(window)
-            views.append(view)
+    private func currentSceneSignature() -> String {
+        var parts = targetScreens.map { screen in
+            "\(SettingsStore.identifier(for: screen)):\(NSStringFromRect(overlayFrame(for: screen)))"
         }
+        parts.append("edges=\(store.avoidEdges)")
+        parts.append("windowSnow=\(store.windowSnow)")
+        return parts.joined(separator: "|")
+    }
+
+    private func rebuildScenes() {
+        for view in flakeViews { view.isPaused = true }
+        for window in flakeWindows { window.orderOut(nil) }
+        for window in pileWindows { window.orderOut(nil) }
+        flakeWindows.removeAll()
+        flakeViews.removeAll()
+        pileWindows.removeAll()
+        pileViews.removeAll()
+
+        let config = store.snowConfig(reducedMotion: reduceMotion)
+        let flakeLevel = windowLevel
+        let pileLevel = self.pileLevel
+
+        for screen in targetScreens {
+            let overlay = overlayFrame(for: screen)
+
+            let pileStore = store.windowSnow ? PileStore() : nil
+            let view = IceView(
+                frame: NSRect(origin: .zero, size: overlay.size),
+                screen: screen,
+                overlay: overlay,
+                config: config,
+                pileStore: pileStore,
+                animated: false
+            )
+            let window = IceWindow(frame: overlay, view: view, level: flakeLevel)
+            window.orderFrontRegardless()
+            flakeWindows.append(window)
+            flakeViews.append(view)
+
+            if let pileStore {
+                let pileView = PileView(overlay: overlay, store: pileStore)
+                view.onPilesChanged = { [weak pileView] in
+                    pileView?.needsDisplay = true
+                }
+                let pileWindow = IceWindow(frame: overlay, view: pileView, level: pileLevel)
+                pileWindow.orderFrontRegardless()
+                pileWindows.append(pileWindow)
+                pileViews.append(pileView)
+            }
+        }
+
+        sceneSignature = currentSceneSignature()
         applyState()
     }
 
     @objc private func screensChanged() {
-        buildWindows()
+        rebuildScenes()
+    }
+
+    @objc private func settingsChanged(_ notification: Notification) {
+        if currentSceneSignature() != sceneSignature {
+            rebuildScenes()
+        } else {
+            applyState()
+        }
     }
 
     // MARK: - Monitoring
@@ -219,6 +217,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             name: NSApplication.didChangeScreenParametersNotification,
             object: nil
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(powerStateChanged),
+            name: .NSProcessInfoPowerStateDidChange,
+            object: nil
+        )
 
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(screenSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
@@ -229,13 +233,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func poll() {
-        let battery = powerSourceIsBattery()
-        if battery != onBattery { onBattery = battery }
+        onBattery = powerSourceIsBattery()
+        idleSeconds = IdleMonitor.secondsSinceLastInput() ?? 0
 
-        if let until = hiddenUntil, until <= Date() {
-            UserDefaults.standard.removeObject(forKey: Key.hiddenUntil)
+        if let until = store.hiddenUntil, until <= Date() {
+            store.hiddenUntil = nil
         }
 
+        applyState()
+    }
+
+    @objc private func powerStateChanged() {
+        lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
         applyState()
     }
 
@@ -246,11 +255,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func screenWake() {
         screensAwake = true
+        idleSeconds = 0
         applyState()
     }
 
     @objc private func accessibilityChanged() {
-        buildWindows()
+        rebuildScenes()
     }
 
     private func powerSourceIsBattery() -> Bool {
@@ -262,10 +272,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func applyState() {
         let animate = shouldAnimate
-        let reduced = reduceMotion
-        for view in views {
-            view.reducedMotion = reduced
+        if ProcessInfo.processInfo.environment["ICEFALL_DEBUG"] != nil {
+            NSLog(
+                "Icefall: animate=%d paused=%d screensAwake=%d lowPower=%d pausedOnBattery=%d idle=%.0fs views=%d",
+                animate ? 1 : 0,
+                store.paused ? 1 : 0,
+                screensAwake ? 1 : 0,
+                lowPowerMode ? 1 : 0,
+                store.pauseOnBattery ? 1 : 0,
+                idleSeconds,
+                flakeViews.count
+            )
+        }
+        let config = store.snowConfig(reducedMotion: reduceMotion)
+        for view in flakeViews {
+            view.apply(config)
             view.isPaused = !animate
+        }
+        for view in pileViews {
+            if animate { view.startSparkling() } else { view.stopSparkling() }
+            view.isHidden = !animate
         }
         updateMenuState()
     }
@@ -312,6 +338,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         layerRoot.submenu = layerMenu
         menu.addItem(layerRoot)
 
+        let windowSnow = NSMenuItem(title: "Snow on windows", action: #selector(toggleWindowSnow), keyEquivalent: "")
+        windowSnow.target = self
+        menu.addItem(windowSnow)
+        windowSnowItem = windowSnow
+
         let displayMenu = NSMenu()
         for (index, label) in ["All displays", "Main display only"].enumerated() {
             let entry = NSMenuItem(title: label, action: #selector(chooseDisplay(_:)), keyEquivalent: "")
@@ -326,10 +357,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
+        let settings = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
+        settings.target = self
+        menu.addItem(settings)
+
         let login = NSMenuItem(title: "Start at login", action: #selector(toggleLoginItem), keyEquivalent: "")
         login.target = self
         menu.addItem(login)
-        loginItemMenuEntry = login
+        loginEntry = login
 
         menu.addItem(.separator())
 
@@ -347,6 +382,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hide.target = self
         menu.addItem(hide)
         hideItem = hide
+
+        let lowPower = NSMenuItem(title: "Pause in Low Power Mode", action: #selector(toggleLowPowerPause), keyEquivalent: "")
+        lowPower.target = self
+        menu.addItem(lowPower)
+        lowPowerItem = lowPower
 
         menu.addItem(.separator())
 
@@ -372,70 +412,90 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateMenuState() {
         for (index, item) in intensityItems.enumerated() {
-            item.state = index == intensity ? .on : .off
+            item.state = index == store.intensity ? .on : .off
         }
         for (index, item) in layerItems.enumerated() {
-            item.state = (index == 1) == aboveWindows ? .on : .off
+            item.state = (index == 1) == store.aboveWindows ? .on : .off
         }
         for (index, item) in displayItems.enumerated() {
-            item.state = (index == 0) == allDisplays ? .on : .off
+            item.state = (index == 0) == store.allDisplays ? .on : .off
         }
-        loginItemMenuEntry?.state = LoginItem.isEnabled ? .on : .off
-        batteryItem?.state = pauseOnBattery ? .on : .off
-        nightItem?.state = nightOnly ? .on : .off
+        windowSnowItem?.state = store.windowSnow ? .on : .off
+        loginEntry?.state = LoginItem.isEnabled ? .on : .off
+        batteryItem?.state = store.pauseOnBattery ? .on : .off
+        nightItem?.state = store.nightOnly ? .on : .off
+        lowPowerItem?.state = store.pauseInLowPower ? .on : .off
         hideItem?.title = isHiddenForNow ? "Show ice again" : "Hide for an hour"
-        pauseItem?.title = (paused || !shouldAnimate) ? "Resume" : "Pause"
+        // Say why it is still, otherwise a paused overlay just looks broken.
+        if store.paused {
+            pauseItem?.title = "Resume"
+        } else if lowPowerMode && store.pauseInLowPower {
+            pauseItem?.title = "Resume (Low Power Mode)"
+        } else if !shouldAnimate {
+            pauseItem?.title = "Resume"
+        } else {
+            pauseItem?.title = "Pause"
+        }
     }
 
     // MARK: - Menu actions
 
     @objc private func chooseIntensity(_ sender: NSMenuItem) {
-        UserDefaults.standard.set(sender.tag, forKey: Key.intensity)
-        for view in views { view.setIntensity(viewIntensity) }
-        updateMenuState()
+        store.intensity = sender.tag
     }
 
     @objc private func chooseLayer(_ sender: NSMenuItem) {
-        UserDefaults.standard.set(sender.tag == 1, forKey: Key.above)
+        store.aboveWindows = sender.tag == 1
+        // The level is a property of the window, so it is applied directly rather
+        // than through a rebuild (which would restart the snow).
         let level = windowLevel
-        for window in windows {
+        for window in flakeWindows {
             window.level = level
             window.orderFrontRegardless()
         }
         updateMenuState()
     }
 
+    @objc private func toggleWindowSnow() {
+        store.windowSnow = !store.windowSnow
+    }
+
     @objc private func chooseDisplay(_ sender: NSMenuItem) {
-        UserDefaults.standard.set(sender.tag == 0, forKey: Key.allDisplays)
-        buildWindows()
+        store.allDisplays = sender.tag == 0
     }
 
     @objc private func togglePause() {
-        let next = !paused
-        UserDefaults.standard.set(next, forKey: Key.paused)
+        let next = !store.paused
+        store.paused = next
         // Taking manual control clears a timed hide.
-        if next { UserDefaults.standard.removeObject(forKey: Key.hiddenUntil) }
-        applyState()
+        if next { store.hiddenUntil = nil }
     }
 
     @objc private func toggleBatteryPause() {
-        UserDefaults.standard.set(!pauseOnBattery, forKey: Key.pauseOnBattery)
-        applyState()
+        store.pauseOnBattery = !store.pauseOnBattery
     }
 
     @objc private func toggleNightOnly() {
-        UserDefaults.standard.set(!nightOnly, forKey: Key.nightOnly)
-        applyState()
+        store.nightOnly = !store.nightOnly
+    }
+
+    @objc private func toggleLowPowerPause() {
+        store.pauseInLowPower = !store.pauseInLowPower
     }
 
     @objc private func toggleHideForAnHour() {
         if isHiddenForNow {
-            UserDefaults.standard.removeObject(forKey: Key.hiddenUntil)
+            store.hiddenUntil = nil
         } else {
-            let until = Date().addingTimeInterval(3600)
-            UserDefaults.standard.set(until.timeIntervalSince1970, forKey: Key.hiddenUntil)
+            store.hiddenUntil = Date().addingTimeInterval(3600)
         }
-        applyState()
+    }
+
+    @objc private func showSettings() {
+        if settingsController == nil {
+            settingsController = SettingsWindowController(store: store)
+        }
+        settingsController?.show()
     }
 
     @objc private func toggleLoginItem() {
@@ -462,9 +522,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
         try? LoginItem.setEnabled(false)
-        if let identifier = Bundle.main.bundleIdentifier {
-            UserDefaults.standard.removePersistentDomain(forName: identifier)
-        }
+        store.reset()
 
         let bundle = Bundle.main.bundleURL
         if bundle.pathExtension == "app" {
@@ -484,5 +542,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func quit() {
         NSApp.terminate(nil)
+    }
+}
+
+/// Seconds since the last input event.
+///
+/// `CGEventSource` reports the session's idle time without any accessibility or
+/// input-monitoring permission — it is a timer, not an event tap. If the system
+/// declines to answer, the feature simply stays inactive.
+enum IdleMonitor {
+    static func secondsSinceLastInput() -> TimeInterval? {
+        guard let anyEvent = CGEventType(rawValue: 0xFFFF_FFFF) else { return nil }
+        let seconds = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyEvent)
+        guard seconds.isFinite, seconds >= 0, seconds < 86_400 * 7 else { return nil }
+        return seconds
     }
 }
