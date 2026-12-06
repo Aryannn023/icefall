@@ -1,0 +1,79 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    # macos-14 was retired on 2 November 2026; macos-15 is the current arm64 image.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the scripts parse
+        run: |
+          bash -n build.sh
+          bash -n install.sh
+          bash -n build-release.sh
+
+      - name: Build the universal app
+        run: bash build.sh
+
+      - name: Assert the binary is arm64 and x86_64
+        run: |
+          file dist/Icefall.app/Contents/MacOS/Icefall
+          archs="$(lipo -archs dist/Icefall.app/Contents/MacOS/Icefall)"
+          echo "archs: $archs"
+          for want in arm64 x86_64; do
+            case " $archs " in
+              *" $want "*) ;;
+              *) echo "$want missing from the universal binary" >&2; exit 1 ;;
+            esac
+          done
+
+      - name: Lint the bundle metadata
+        run: |
+          plutil -lint dist/Icefall.app/Contents/Info.plist
+          test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' \
+            dist/Icefall.app/Contents/Info.plist)" = "13.0"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \
+            dist/Icefall.app/Contents/Info.plist)" = "com.aryannn.icefall"
+
+      - name: Verify the signature
+        run: codesign --verify --strict dist/Icefall.app
+
+      - name: Check the icon was generated
+        run: test -s dist/Icefall.app/Contents/Resources/AppIcon.icns
+
+      - name: Check the install script
+        run: |
+          bash install.sh --dest "$RUNNER_TEMP/apps" --no-launch
+          test -x "$RUNNER_TEMP/apps/Icefall.app/Contents/MacOS/Icefall"
+          test -f "$RUNNER_TEMP/apps/Icefall.app/Contents/Resources/AppIcon.icns"
+
+      - name: Offscreen render check (arm64)
+        run: |
+          swiftc -O -target "arm64-apple-macos13.0" \
+            src/SnowParticle.swift src/Weather.swift src/SnowGlyph.swift src/WindowTracker.swift \
+            src/SnowPile.swift src/CPUIceRenderer.swift src/MetalIceRenderer.swift \
+            src/IceView.swift tools/main.swift -o rendercheck
+          ./rendercheck
+
+  intel:
+    # Native x86_64: proves the Intel slice actually runs, not just links.
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: ICEFALL_ARCHS=x86_64 bash build.sh
+
+      - name: Offscreen render check (x86_64)
+        run: |
+          swiftc -O -target "x86_64-apple-macos13.0" \
+            src/SnowParticle.swift src/Weather.swift src/SnowGlyph.swift src/WindowTracker.swift \
+            src/SnowPile.swift src/CPUIceRenderer.swift src/MetalIceRenderer.swift \
+            src/IceView.swift tools/main.swift -o rendercheck
+          ./rendercheck
